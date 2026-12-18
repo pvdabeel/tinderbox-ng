@@ -122,6 +122,10 @@ GENTOO_LOCALE_NAME="${GENTOO_LOCALE_NAME:-en_US.utf8}"
 CHROOT_TREE_PATH="/usr/portage"
 CHROOT_DISTFILES_PATH="/var/cache/distfiles"
 CHROOT_CCACHE_PATH="/var/cache/ccache"
+# Session-local ccache preprocessor temps. Lives on the overlay /tmp so
+# leftovers from killed compiles die with the session instead of filling
+# the shared host cache (max_size does not cap $CCACHE_DIR/tmp).
+CHROOT_CCACHE_TEMPDIR="/tmp/ccache-tmp"
 CHROOT_BINPKGS_PATH="/var/cache/binpkgs"
 CHROOT_PORTAGE_NG="/opt/portage-ng"
 CHROOT_GRAPH_DIR="/root/Graph"
@@ -160,6 +164,9 @@ TINDERBOX_SESSIONS_TMPFS_SIZE="${TINDERBOX_SESSIONS_TMPFS_SIZE:-auto}"
 # rates on the second matrix pass without churning the cache. Bumping
 # this only consumes disk; ccache compresses and only fills lazily.
 TINDERBOX_CCACHE_MAX_SIZE="${TINDERBOX_CCACHE_MAX_SIZE:-100G}"
+# Age gate for sweeping leftover files in $CCACHE_DIR/tmp. In-flight
+# compiles keep mtime fresh; 120 minutes is well above a single compile.
+TINDERBOX_CCACHE_TMP_MAX_AGE_MIN="${TINDERBOX_CCACHE_TMP_MAX_AGE_MIN:-120}"
 
 # Live Portage ebuild emerged into the baseline after bootstrap templates
 # and dev-vcs/git are in place. Both emerge-side compares and selftest use
@@ -263,6 +270,119 @@ _ensure_git_safe_directory() {
   fi
   [[ -f "$SHARE_DIR/baseline.gitconfig" ]] || return 0
   cp_template baseline.gitconfig "$cfg"
+}
+
+# Create the in-chroot ccache temporary_dir as 2775 portage:portage so
+# FEATURES=userpriv compiles can write preprocessor temps. $1 is a
+# chroot root (baseline or session merged). No-ops when the root is
+# missing or not writable.
+_ensure_ccache_tempdir() {
+  local root="${1:-}"
+  local dir
+  [[ -n "$root" && -d "$root" ]] || return 0
+  dir="$root$CHROOT_CCACHE_TEMPDIR"
+  install -d -m 1777 "$root/tmp" 2>/dev/null || mkdir -p "$root/tmp" 2>/dev/null || return 0
+  install -d -m 2775 "$dir" 2>/dev/null || return 0
+  chown 250:250 "$dir" 2>/dev/null || true
+  chmod 2775 "$dir" 2>/dev/null || true
+}
+
+# True when baseline /etc/ccache.conf points temporary_dir at the
+# session-local path. Missing conf is "not applicable" (ccache not
+# installed yet) and is handled by the caller.
+_ccache_conf_tempdir_ok() {
+  local cfg="$BASELINE_DIR/etc/ccache.conf"
+  [[ -f "$cfg" ]] || return 1
+  grep -Eq "^[[:space:]]*temporary_dir[[:space:]]*=[[:space:]]*${CHROOT_CCACHE_TEMPDIR}[[:space:]]*$" "$cfg"
+}
+
+# Append temporary_dir to an existing baseline ccache.conf when the
+# key is absent. Leaves an operator-chosen temporary_dir alone.
+# Returns 0 if the desired path is now set, 1 otherwise.
+_ensure_baseline_ccache_conf_tempdir() {
+  local cfg="$BASELINE_DIR/etc/ccache.conf"
+  [[ -f "$cfg" ]] || return 1
+  if _ccache_conf_tempdir_ok; then
+    return 0
+  fi
+  if grep -Eq '^[[:space:]]*temporary_dir[[:space:]]*=' "$cfg"; then
+    return 1
+  fi
+  [[ -w "$cfg" ]] || return 1
+  cat >>"$cfg" <<EOF
+
+# Session-local preprocessor temps (tinderbox-ng). Shared \$CCACHE_DIR/tmp
+# is unbounded; killed compiles leak there. Overlay /tmp dies with the session.
+temporary_dir      = $CHROOT_CCACHE_TEMPDIR
+EOF
+  _ccache_conf_tempdir_ok
+}
+
+# Append CCACHE_TEMPDIR to baseline make.conf when the key is absent.
+# Leaves an operator-chosen value alone.
+_ensure_baseline_makeconf_ccache_tempdir() {
+  local mc="$BASELINE_DIR/etc/portage/make.conf"
+  [[ -f "$mc" ]] || return 1
+  if grep -Eq '^[[:space:]]*CCACHE_TEMPDIR=' "$mc"; then
+    return 0
+  fi
+  [[ -w "$mc" ]] || return 1
+  printf '\n# Session-local ccache preprocessor temps (tinderbox-ng).\nCCACHE_TEMPDIR="%s"\n' \
+    "$CHROOT_CCACHE_TEMPDIR" >>"$mc"
+  grep -Eq '^[[:space:]]*CCACHE_TEMPDIR=' "$mc"
+}
+
+_tinderbox_session_count() {
+  if [[ ! -d "$SESSIONS_DIR" ]]; then
+    printf '0'
+    return 0
+  fi
+  find "$SESSIONS_DIR" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | wc -l | tr -d ' '
+}
+
+# Delete leftover ccache preprocessor temps on the shared host cache.
+# max_size never reclaims this directory. Age-based deletion leaves
+# in-flight compiles alone; when no sessions exist, remaining files
+# are orphans (reboot / kill) and are removed regardless of age.
+# Also sweeps baseline $CHROOT_CCACHE_TEMPDIR leftovers from bootstrap
+# compiles that ran before sessions existed.
+_ccache_sweep_shared_tmp() {
+  local age="${TINDERBOX_CCACHE_TMP_MAX_AGE_MIN:-120}"
+  local sessions stale=0 idle=0 dir
+  [[ "$age" =~ ^[0-9]+$ ]] || age=120
+  sessions="$(_tinderbox_session_count)"
+
+  for dir in "$CCACHE_DIR/tmp" "$BASELINE_DIR$CHROOT_CCACHE_TEMPDIR"; do
+    [[ -d "$dir" ]] || continue
+    stale=$((stale + $(find "$dir" -mindepth 1 -type f -mmin +"$age" 2>/dev/null | wc -l)))
+    find "$dir" -mindepth 1 -type f -mmin +"$age" -delete 2>/dev/null || true
+    if (( sessions == 0 )); then
+      idle=$((idle + $(find "$dir" -mindepth 1 -type f 2>/dev/null | wc -l)))
+      find "$dir" -mindepth 1 -type f -delete 2>/dev/null || true
+    fi
+  done
+
+  if (( stale > 0 || idle > 0 )); then
+    log_info "swept ccache tmp leftovers (stale>$age min: $stale; idle orphans: $idle)"
+  fi
+}
+
+_ccache_hashed_size_h() {
+  if [[ -d "$CCACHE_DIR" ]]; then
+    du -sh --exclude="$CCACHE_DIR/tmp" "$CCACHE_DIR" 2>/dev/null | awk '{print $1}'
+  else
+    printf '%s' '-'
+  fi
+}
+
+_ccache_tmp_size_h() {
+  if [[ -d "$CCACHE_DIR/tmp" ]]; then
+    du -sh "$CCACHE_DIR/tmp" 2>/dev/null | awk '{print $1}'
+  elif [[ -d "$CCACHE_DIR" ]]; then
+    printf '%s' '0'
+  else
+    printf '%s' '-'
+  fi
 }
 
 # -----------------------------------------------------------------------------
@@ -564,6 +684,9 @@ _ns_session_mount() {
     mkdir -p "$merged$CHROOT_CCACHE_PATH"
     _mount_quiet --bind "$CCACHE_DIR" "$merged$CHROOT_CCACHE_PATH"
   fi
+  # Overlay-local temps: session destroy reclaims anything a killed
+  # compile left behind. Must exist before the first ccache invocation.
+  _ensure_ccache_tempdir "$merged"
 
   if [[ -d "$BINPKGS_DIR" ]]; then
     mkdir -p "$merged$CHROOT_BINPKGS_PATH"
@@ -1056,6 +1179,49 @@ cmd_doctor() {
     fi
   fi
 
+  # Shared $CCACHE_DIR/tmp is outside max_size. Sweep leftovers from
+  # killed compiles; warn if the hashed cache is fine but tmp is large.
+  _ccache_sweep_shared_tmp
+  if [[ -d "$CCACHE_DIR/tmp" ]]; then
+    local tmp_kib
+    tmp_kib="$(du -sk "$CCACHE_DIR/tmp" 2>/dev/null | awk '{print $1}')"
+    if [[ "$tmp_kib" =~ ^[0-9]+$ ]] && (( tmp_kib > 1048576 )); then
+      log_warn "shared ccache tmp is $(_ccache_tmp_size_h) (max_size does not cap this dir)"
+      log_warn "  leftovers older than ${TINDERBOX_CCACHE_TMP_MAX_AGE_MIN} min were swept; remaining files are recent"
+      warn=$((warn+1))
+    else
+      log_ok "shared ccache tmp $(_ccache_tmp_size_h) (swept leftovers; hashed cache $(_ccache_hashed_size_h))"
+    fi
+  fi
+
+  if [[ -f "$BASELINE_DIR/etc/ccache.conf" ]]; then
+    if _ccache_conf_tempdir_ok; then
+      log_ok "baseline ccache temporary_dir=$CHROOT_CCACHE_TEMPDIR (session-local)"
+    elif _ensure_baseline_ccache_conf_tempdir; then
+      log_ok "baseline ccache temporary_dir healed to $CHROOT_CCACHE_TEMPDIR"
+    else
+      log_warn "baseline /etc/ccache.conf does not set temporary_dir=$CHROOT_CCACHE_TEMPDIR"
+      log_warn "  killed compiles leak preprocessor temps into $CCACHE_DIR/tmp"
+      log_warn "  heal: tinderbox-ng install-ccache"
+      log_warn "  or, if frozen: tinderbox-ng baseline-thaw && tinderbox-ng doctor"
+      warn=$((warn+1))
+    fi
+    _ensure_ccache_tempdir "$BASELINE_DIR"
+  fi
+
+  if [[ -f "$BASELINE_DIR/etc/portage/make.conf" ]] && _baseline_ccache_installed; then
+    if grep -Eq '^[[:space:]]*CCACHE_TEMPDIR=' "$BASELINE_DIR/etc/portage/make.conf"; then
+      log_ok "baseline make.conf CCACHE_TEMPDIR pinned"
+    elif _ensure_baseline_makeconf_ccache_tempdir; then
+      log_ok "baseline make.conf CCACHE_TEMPDIR healed to $CHROOT_CCACHE_TEMPDIR"
+    else
+      log_warn "baseline make.conf has no CCACHE_TEMPDIR; builds may still use shared ccache tmp"
+      log_warn "  heal: tinderbox-ng refresh-baseline-config"
+      log_warn "  or, if frozen: tinderbox-ng baseline-thaw && tinderbox-ng doctor"
+      warn=$((warn+1))
+    fi
+  fi
+
   if (( fail > 0 )); then
     die "preflight: $fail error(s), $warn warning(s); fix errors before bootstrap"
   fi
@@ -1529,6 +1695,9 @@ EOF
 #     all mounted at /var/cache/ccache via different overlay merged-dirs
 #     would otherwise see inconsistent st_dev values and constantly
 #     invalidate each other.
+#   - temporary_dir: session-local /tmp/ccache-tmp so killed compiles
+#     cannot leak preprocessor temps into the shared host cache.
+#     max_size does not apply to $CCACHE_DIR/tmp.
 #
 # Permissions: portage's userfetch/usersandbox runs the build phases as
 # uid 250 (portage). The cache directory must be writable by that user
@@ -1557,6 +1726,7 @@ bootstrap_install_ccache() {
 emerge --quiet-build=y --jobs="\$(nproc)" --load-average="\$(nproc)" \
        --keep-going=y --oneshot dev-util/ccache
 install -d -m 2775 -o portage -g portage /var/cache/ccache
+install -d -m 2775 -o portage -g portage $CHROOT_CCACHE_TEMPDIR
 cat >/etc/ccache.conf <<'CFG'
 # Generated by tinderbox-ng bootstrap_install_ccache.
 # Tune via TINDERBOX_CCACHE_MAX_SIZE on the next bootstrap, or edit in
@@ -1565,10 +1735,12 @@ max_size           = $TINDERBOX_CCACHE_MAX_SIZE
 compression        = true
 compression_level  = 6
 inode_cache        = false
+temporary_dir      = $CHROOT_CCACHE_TEMPDIR
 CFG
 ccache --version | head -n1
-ccache --show-config 2>/dev/null | grep -E '^(max_size|cache_dir|compression)' || true
+ccache --show-config 2>/dev/null | grep -E '^(max_size|cache_dir|compression|temporary_dir)' || true
 EOF
+  _ensure_ccache_tempdir "$BASELINE_DIR"
   _baseline_sync_ccache_feature
   log_ok "ccache installed; max_size=$TINDERBOX_CCACHE_MAX_SIZE; shared dir: $CCACHE_DIR"
 }
@@ -2083,7 +2255,8 @@ EOF
 # / re-write /etc/ccache.conf in place. Equivalent to running
 # `bootstrap_install_ccache` standalone with the baseline temporarily
 # unfrozen. Idempotent: re-emerging ccache is a no-op if already present
-# and the .conf file is overwritten with current TINDERBOX_CCACHE_MAX_SIZE.
+# and the .conf file is overwritten with current TINDERBOX_CCACHE_MAX_SIZE
+# and temporary_dir=/tmp/ccache-tmp.
 #
 # Use this when:
 #   - You bootstrapped on an older revision of tinderbox-ng and want
@@ -3358,6 +3531,7 @@ SIGINT, etc.).
 
 Behaviour:
   * Auto-mounts the sessions tmpfs if not already mounted.
+  * Sweeps leftover shared ccache tmp files from killed compiles.
   * Refuses to launch if a compare-matrix driver is already running
     (use --force to override; not recommended — two parallel matrices
     will oversubscribe the host).
@@ -3394,6 +3568,9 @@ CONT_HELP
   done
 
   _ensure_sessions_tmpfs
+  # Interrupted matrices leave ccache preprocessor temps on the shared
+  # cache. Sweep before launching workers so a resume cannot refill /.
+  _ccache_sweep_shared_tmp
 
   local reports_dir="${REPORTS_DIR_DEFAULT:-$TINDERBOX_ROOT/reports}"
 
@@ -3676,7 +3853,8 @@ cmd_status() {
   printf '  tree pin             %s\n' "$([[ -f $SHARED_DIR/portage-tree.commit ]] && cat "$SHARED_DIR/portage-tree.commit" || echo MISSING)"
   printf '  kb.qlf               %s\n' "$([[ -f $BASELINE_DIR$CHROOT_PORTAGE_NG/Knowledge/kb.qlf ]] && echo present || echo MISSING)"
   printf '  distfiles size       %s\n' "$(du -sh "$DISTFILES_DIR" 2>/dev/null | awk '{print $1}')"
-  printf '  ccache size          %s\n' "$(du -sh "$CCACHE_DIR" 2>/dev/null | awk '{print $1}')"
+  printf '  ccache size          %s\n' "$(_ccache_hashed_size_h)"
+  printf '  ccache tmp           %s\n' "$(_ccache_tmp_size_h)"
   printf '  sessions             %s\n' "$(find "$SESSIONS_DIR" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | wc -l)"
   if sessions_tmpfs_active; then
     local sz used avail
@@ -3998,10 +4176,16 @@ _progress_render_frame() {
   # warm-cache fast (<50 ms once the dentries are in the kernel cache);
   # cold path is ~0.5 s on a 25 GB distfiles tree which is acceptable for
   # a 2 s refresh loop.
-  local distfiles_sz ccache_sz
+  local distfiles_sz ccache_sz ccache_tmp_sz
   distfiles_sz="$(du -sBG "$DISTFILES_DIR" 2>/dev/null | awk '{print $1}' | tr -d 'G')"
-  ccache_sz="$(   du -sBG "$CCACHE_DIR"    2>/dev/null | awk '{print $1}' | tr -d 'G')"
-  printf 'Distfiles:  %sG    Ccache: %sG\n' "${distfiles_sz:-?}" "${ccache_sz:-?}"
+  ccache_sz="$(du -sBG --exclude="$CCACHE_DIR/tmp" "$CCACHE_DIR" 2>/dev/null | awk '{print $1}' | tr -d 'G')"
+  if [[ -d "$CCACHE_DIR/tmp" ]]; then
+    ccache_tmp_sz="$(du -sBG "$CCACHE_DIR/tmp" 2>/dev/null | awk '{print $1}' | tr -d 'G')"
+  else
+    ccache_tmp_sz="0"
+  fi
+  printf 'Distfiles:  %sG    Ccache: %sG    Ccache tmp: %sG\n' \
+    "${distfiles_sz:-?}" "${ccache_sz:-?}" "${ccache_tmp_sz:-?}"
   printf '\n'
 
   # ---- Realtime success / failure breakdown (matrix only) ----
@@ -5105,6 +5289,7 @@ _ns_baseline_mount() {
 
   _ensure_git3_src
   _ensure_git_safe_directory
+  _ensure_ccache_tempdir "$M"
   _mount_quiet --bind "$DISTFILES_DIR" "$M$CHROOT_DISTFILES_PATH"
 
   # Bind the shared binpkgs cache so portage-ng's `--sync` (run via refresh-kb
@@ -5336,6 +5521,10 @@ Environment:
   TINDERBOX_CCACHE_MAX_SIZE       Cap for the shared ccache (default 100G).
                                   Read by bootstrap_install_ccache and the
                                   `install-ccache` retrofit subcommand.
+  TINDERBOX_CCACHE_TMP_MAX_AGE_MIN  Age in minutes before doctor/continue
+                                  delete leftover files in the shared
+                                  ccache tmp dir (default 120). Idle hosts
+                                  with no sessions also drop newer orphans.
   TINDERBOX_KERNEL_PACKAGE        Kernel-source package emerged into the
                                   baseline (default sys-kernel/gentoo-sources).
                                   Read by bootstrap_install_kernel_sources and

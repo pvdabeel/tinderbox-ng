@@ -154,6 +154,9 @@ Retrofit
 .I /etc/ccache.conf
 into an existing baseline (or bump
 .IR max_size ).
+Writes
+.I temporary_dir=/tmp/ccache\-tmp
+so preprocessor temps stay on the session overlay.
 Idempotent.
 .TP
 .B install\-kernel\-sources
@@ -280,7 +283,7 @@ Print files modified in the session's upper layer.
 .B status
 Show
 .B tinderbox\-ng
-global state (paths, pin, sizes).
+global state (paths, pin, hashed ccache size, shared ccache tmp size).
 .
 .SS Resolver operations
 .TP
@@ -417,6 +420,7 @@ Auto\-mounts the sessions
 .BR tmpfs (5),
 auto\-detects the most recent run, recovers mode/manifest/jobs from
 .IR meta.txt ,
+sweeps leftover shared ccache tmp files,
 and dispatches
 .B compare\-matrix
 on every target not yet in
@@ -592,7 +596,11 @@ Current pinned commit hash.
 Persistent fetch cache.
 .TP
 .I ccache/
-Optional shared ccache.
+Optional shared ccache (hashed buckets). Preprocessor temps live in
+session
+.I /tmp/ccache\-tmp ,
+not in
+.IR ccache/tmp .
 .TP
 .I binpkgs/
 Optional shared binpkgs cache.
@@ -748,6 +756,17 @@ Cap for the shared
 .BR ccache (1)
 (default
 .BR 100G ).
+Does not apply to leftover files in
+.IR $TINDERBOX_ROOT/shared/ccache/tmp .
+.TP
+.B TINDERBOX_CCACHE_TMP_MAX_AGE_MIN
+Age in minutes before
+.B doctor
+and
+.B continue
+delete leftover files in the shared ccache tmp dir (default
+.BR 120 ).
+When no sessions exist, newer orphans are removed as well.
 .TP
 .B TINDERBOX_KERNEL_PACKAGE
 Kernel\-source package emerged into the baseline (default
@@ -1165,10 +1184,14 @@ permissions and
 .I /etc/gitconfig
 .B safe.directory=*
 when the baseline is writable.
+It also sweeps leftover shared ccache tmp files and heals
+.I temporary_dir=/tmp/ccache\-tmp
+in
+.IR /etc/ccache.conf .
 .PP
 .B "tinderbox\-ng status"
-prints global state (paths, pinned tree commit, baseline frozen?, sizes of
-shared caches, sessions) which is the right second step.
+prints global state (paths, pinned tree commit, baseline frozen?, hashed
+ccache size, shared ccache tmp size, sessions) which is the right second step.
 .PP
 Per\-session logs land under
 .I $TINDERBOX_ROOT/sessions/<name>/logs/

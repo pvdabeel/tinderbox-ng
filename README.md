@@ -190,11 +190,14 @@ qualified) so any missing host-side tool is reported up front:
    `ln -sf /proc/self/mounts /etc/mtab`.
 7. `emerge dev-lang/swi-prolog dev-vcs/git net-misc/curl`.
 8. `emerge dev-util/ccache` and writes `/etc/ccache.conf` with
-   `max_size = $TINDERBOX_CCACHE_MAX_SIZE` (default 100G), then
+   `max_size = $TINDERBOX_CCACHE_MAX_SIZE` (default 100G) and
+   `temporary_dir = /tmp/ccache-tmp`, then
    `chown portage:portage /var/cache/ccache && chmod 2775` so the
    shared cache is writable by Portage's `userfetch`/`usersandbox` user.
    Stage3 does not include ccache; without this step the
-   `FEATURES="ccache"` bit is silently inert.
+   `FEATURES="ccache"` bit is silently inert. Preprocessor temps stay
+   on the session overlay (`/tmp/ccache-tmp`); `max_size` does not cap
+   `$SHARED_DIR/ccache/tmp`.
 9. `git clone`s `portage-ng` from `$PORTAGE_NG_URL` @ `$PORTAGE_NG_REF`
    (default `https://github.com/pvdabeel/portage-ng.git` @ `master`)
    directly into `baseline/opt/portage-ng` (in-chroot path
@@ -880,6 +883,11 @@ approximate.
   written into `/etc/ccache.conf` at install time). Bump it via
   `sudo TINDERBOX_CCACHE_MAX_SIZE=200G tinderbox-ng install-ccache`,
   which rewrites the config in place and re-freezes the baseline.
+  `temporary_dir` is `/tmp/ccache-tmp` (session overlay). `doctor` and
+  `continue` sweep leftover files in `$SHARED_DIR/ccache/tmp` older than
+  `$TINDERBOX_CCACHE_TMP_MAX_AGE_MIN` (default 120); on an idle host
+  with no sessions they also drop newer orphans. `status` reports the
+  hashed cache and the shared tmp dir separately.
 - **Soft-frozen baseline.** Bootstrap finishes with `chmod -R a-w`.
   This is a speed bump against accidental host-side edits; root can
   still write (DAC bypass). We do not use `chattr +i` because it would
@@ -977,7 +985,8 @@ ships a particular `kb.qlf`, the resolver disagrees with `emerge`.
 | `GENTOO_LOCALE_NAME` | `en_US.utf8` | Argument to `eselect locale set`. |
 | `TINDERBOX_SESSIONS_TMPFS_SIZE` | `100G` | tmpfs cap for `$TINDERBOX_ROOT/sessions`. Empty/`0` disables. |
 | `TINDERBOX_COMPARE_PN_SINGLE_PASS` | `1` | `compare --build` runs portage-ng once (`--build`) and splits logs. Set `0` for legacy separate `--pretend` + `--build` passes. |
-| `TINDERBOX_CCACHE_MAX_SIZE` | `100G` | `max_size` written into `/etc/ccache.conf` by `bootstrap_install_ccache` and `install-ccache`. |
+| `TINDERBOX_CCACHE_MAX_SIZE` | `100G` | `max_size` written into `/etc/ccache.conf` by `bootstrap_install_ccache` and `install-ccache`. Does not cap `$SHARED_DIR/ccache/tmp`. |
+| `TINDERBOX_CCACHE_TMP_MAX_AGE_MIN` | `120` | Age gate for `doctor` / `continue` sweeps of leftover shared ccache tmp files. |
 | `TINDERBOX_REBOOTSTRAP` | (unset) | If set, `bootstrap` overwrites an existing baseline. |
 | `TINDERBOX_SKIP_DOCTOR` | (unset) | If set, `bootstrap` skips its preflight doctor pass. |
 | `TINDERBOX_BOOTSTRAP_SELFTEST` | (unset) | If set, `bootstrap` runs `selftest` on completion. |
